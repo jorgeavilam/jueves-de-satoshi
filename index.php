@@ -9,15 +9,19 @@ $years  = get_years();
 $global = ['sats' => 0, 'inv' => 0.0, 'compras' => 0, 'planned' => 0];
 $yearCards = [];
 $allPurchases = [];
+$journeyYears = [];
 foreach ($years as $yr) {
     $p = get_purchases((int)$yr['id']);
     $s = year_summary($p, $prices);
     $planned = planned_purchases($yr, $p);
+    $closed  = year_is_closed($yr, $p);
+    $journeyYears[] = ['year' => (int)$yr['year'], 'closed' => $closed, 'purchases' => $p];
     $global['sats']    += $s['sats'];
     $global['inv']     += $s['invertido'];
     $global['compras'] += $s['compras'];
     $global['planned'] += $planned;
-    $yearCards[] = ['year' => $yr, 'sum' => $s, 'planned' => $planned];
+    $yearCards[] = ['year' => $yr, 'sum' => $s, 'planned' => $planned, 'closed' => $closed,
+                    'next' => year_next_purchase($yr, $p)];
     $allPurchases = array_merge($allPurchases, $p);
 }
 usort($allPurchases, fn($a, $b) => strcmp($a['fecha'], $b['fecha']));
@@ -28,6 +32,12 @@ $globalPnl = $globalVal - $global['inv'];
 $globalPct = $global['inv'] > 0 ? $globalPnl / $global['inv'] : 0;
 $globalProg = $global['planned'] ? min(100, $global['compras'] / $global['planned'] * 100) : 0;
 $streak = purchase_streak($allPurchases);
+$globalBtc  = $global['sats'] / SATS_PER_BTC;
+$globalCost = $globalBtc > 0 ? $global['inv'] / $globalBtc : 0.0;
+
+// Todo el recorrido en una gráfica: solo con montos a la vista y algo que dibujar
+$journey = show_amounts() ? journey_series($journeyYears, $prices) : null;
+if ($journey && count($journey['dates']) < 2) $journey = null;
 
 /* ---------- Modo bóveda: caja fuerte para el público, detalle para el dueño ---------- */
 if (privacy_mode() === 'vault' && !viewer_is_owner()) {
@@ -133,7 +143,49 @@ if (privacy_mode() === 'vault'): ?>
         <div class="kpi-value <?= $globalPnl >= 0 ? 'pos' : 'neg' ?>"><?= fmt_pct($globalPct) ?></div>
         <div class="kpi-sub <?= $globalPnl >= 0 ? 'pos' : 'neg' ?>"><?= ($globalPnl >= 0 ? '+' : '−') . money(abs($globalPnl)) ?></div>
       </div>
+      <?php if ($globalCost > 0): ?>
+      <div class="kpi">
+        <div class="kpi-label"><?= e(t('kpi_avg_cost')) ?><?= tip('tip_avg_cost') ?></div>
+        <div class="kpi-value"><?= money($globalCost) ?></div>
+        <div class="kpi-sub"><?= e(currency_code()) ?> · <?= e(t('kpi_pct_of_btc', fmt_num($globalBtc * 100, 2))) ?></div>
+      </div>
+      <?php endif; ?>
     </div>
+
+    <?php if ($journey): $jYears = array_keys($journey['years']); ?>
+    <div class="chart-card">
+      <h3>🏗️ <?= e(t('chart_journey')) ?></h3>
+      <div class="chart-hint"><?= e(t('chart_journey_hint')) ?></div>
+      <div class="chart-wrap"><canvas id="chartRecorrido" role="img" aria-label="<?= e(t('chart_journey')) ?>"></canvas></div>
+      <details class="chart-data">
+        <summary><?= e(t('chart_data_toggle')) ?></summary>
+        <div class="table-wrap">
+          <table class="chart-table">
+            <thead><tr>
+              <th><?= e(t('th_date')) ?></th>
+              <?php if (count($jYears) > 1): foreach ($jYears as $jy): ?><th><?= (int)$jy ?></th><?php endforeach; endif; ?>
+              <th><?= e(t('journey_total')) ?></th>
+              <th><?= e(t('contrib_label', currency_code())) ?></th>
+              <th><?= e(t('kpi_return')) ?></th>
+            </tr></thead>
+            <tbody>
+              <?php for ($i = count($journey['dates']) - 1; $i >= 0; $i--):
+                $tot = 0.0; foreach ($jYears as $jy) $tot += $journey['years'][$jy][$i];
+                $inv = $journey['inv'][$i]; $r = $inv > 0 ? ($tot - $inv) / $inv : 0; ?>
+              <tr>
+                <td><?= e($journey['hoy'] && $i === count($journey['dates']) - 1 ? t('after_today') : fmt_fecha($journey['dates'][$i])) ?></td>
+                <?php if (count($jYears) > 1): foreach ($jYears as $jy): ?><td><?= $journey['years'][$jy][$i] > 0 ? money($journey['years'][$jy][$i]) : '—' ?></td><?php endforeach; endif; ?>
+                <td><?= money($tot) ?></td>
+                <td><?= money($inv) ?></td>
+                <td class="<?= $r >= 0 ? 'pos' : 'neg' ?>"><?= fmt_pct($r) ?></td>
+              </tr>
+              <?php endfor; ?>
+            </tbody>
+          </table>
+        </div>
+      </details>
+    </div>
+    <?php endif; ?>
 
     <?php else: ?>
     <div class="kpi-grid">
@@ -171,20 +223,38 @@ if (privacy_mode() === 'vault'): ?>
         $yr = $yc['year']; $s = $yc['sum']; $planned = $yc['planned'];
         $prog = $planned ? min(100, $s['compras'] / $planned * 100) : 0; ?>
       <a class="year-card" href="<?= e(year_url((int)$yr['year'])) ?>">
-        <div class="year-num"><?= (int)$yr['year'] ?></div>
+        <div class="year-card-head">
+          <div class="year-num"><?= (int)$yr['year'] ?></div>
+          <?php if ($yc['closed']): ?>
+            <span class="state-badge is-closed">✓ <?= e(t('badge_closed')) ?></span>
+          <?php elseif ($s['compras']): ?>
+            <span class="state-badge is-open"><?= e(t('badge_open')) ?></span>
+          <?php endif; ?>
+        </div>
         <div class="kpi-sub">
           <?= show_amounts()
               ? e(t('year_weekly', money_full($yr['weekly_amount']), day_name(purchase_day()), $s['compras'], $planned))
               : e(t('of_planned', $planned)) . ' · ' . fmt_int($s['compras']) ?>
         </div>
         <div class="year-progress"><div class="year-progress-bar" style="width:<?= round($prog, 1) ?>%"></div></div>
-        <div class="kpi-sub" style="margin-top:4px"><?= e(t('year_progress_pct', fmt_num($prog, 0))) ?></div>
-        <?php if (show_amounts()): ?>
+        <div class="kpi-sub" style="margin-top:4px">
+          <?php if ($yc['closed']): ?>
+            <?= e(fmt_fecha_corta($s['primera'])) ?> – <?= e(fmt_fecha($s['ultima'])) ?>
+          <?php elseif ($yc['next']): ?>
+            <?= $s['compras'] ? e(t('year_progress_pct', fmt_num($prog, 0))) . ' · ' : '' ?><?= e(t('next_purchase', fmt_fecha_dia($yc['next']))) ?>
+          <?php else: ?>
+            <?= e(t('year_progress_pct', fmt_num($prog, 0))) ?>
+          <?php endif; ?>
+        </div>
+        <?php if (show_amounts() && $s['compras']): ?>
         <div class="year-stats">
           <div><strong><?= fmt_int($s['sats']) ?></strong><span><?= e(t('stat_sats')) ?></span></div>
           <div><strong><?= money($s['invertido']) ?></strong><span><?= e(t('stat_invested')) ?></span></div>
           <div><strong class="<?= $s['pnl'] >= 0 ? 'pos' : 'neg' ?>"><?= fmt_pct($s['pnl_pct']) ?></strong><span><?= e(t('stat_return')) ?></span></div>
         </div>
+        <?php if ($yc['closed']): ?>
+        <div class="kpi-sub" style="margin-top:8px"><?= e(t('card_at_close', fmt_pct($s['cierre_pnl_pct']))) ?> → <?= e(t('card_today', fmt_pct($s['pnl_pct']))) ?></div>
+        <?php endif; ?>
         <?php endif; ?>
       </a>
       <?php endforeach; ?>
@@ -209,5 +279,26 @@ if (privacy_mode() === 'vault'): ?>
     </p>
   </div>
 </section>
+
+<?php if ($journey):
+    // Datos de la gráfica como JSON, que no se ejecuta: la CSP no deja correr scripts en línea
+    $jy = [];
+    foreach ($journey['years'] as $y => $vals) $jy[] = ['year' => (int)$y, 'values' => $vals];
+    $closes = array_map(fn($c) => ['fecha' => $c['fecha'], 'label' => t('close_mark', (string)$c['year']), 'short' => (string)$c['year']], $journey['closes']); ?>
+<script type="application/json" id="jdsData"><?= json_encode([
+    'locale'   => tr('locale_js'),
+    'symbol'   => currency_symbol(),
+    'currency' => currency_code(),
+    'months'   => tr('months_short'),
+    'journey'  => ['dates' => $journey['dates'], 'inv' => $journey['inv'], 'years' => $jy, 'closes' => $closes, 'hoy' => $journey['hoy']],
+    'i18n'     => [
+        'today'   => t('after_today'),
+        'contrib' => t('contrib_label', currency_code()),
+        'total'   => t('journey_total'),
+    ],
+], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP) ?></script>
+<script src="<?= SITE_URL ?>/assets/js/vendor/chart-4.4.3.umd.js"></script>
+<script src="<?= SITE_URL ?>/assets/js/charts.js?v=<?= asset_version() ?>"></script>
+<?php endif; ?>
 
 <?php page_foot(); ?>

@@ -61,7 +61,7 @@ unset($GLOBALS['jds_locale'], $GLOBALS['jds_lang_ver']);
  * Van en la meta description y en el JSON-LD: un %d de más tumba la página del año. */
 echo "\nResúmenes para buscadores y LLMs\n";
 $ys = ['compras' => 28, 'sats' => 2252166, 'btc' => 0.02252166, 'invertido' => 28000.0, 'valor' => 34912.0,
-       'pnl_pct' => 0.2468, 'streak' => 28, 'efecto_btc' => 5454.0, 'efecto_fx' => 1457.0];
+       'pnl_pct' => 0.2468, 'streak' => 28, 'efecto_btc' => 5454.0, 'efecto_fx' => 1457.0, 'costo_btc' => 1243247.0];
 $g  = ['compras' => 28, 'planned' => 42, 'sats' => 2252166, 'inv' => 28000.0, 'val' => 34912.0, 'streak' => 28, 'first' => '2026-03-19'];
 foreach (JDS_LOCALES as $loc) {
     $GLOBALS['jds_locale'] = $loc;
@@ -153,6 +153,102 @@ foreach ([
     $ok("$caso: las partes suman la ganancia", abs($b['btc'] + $b['fx'] - $total) < 0.0001,
         sprintf('btc %.2f + tc %.2f = %.2f', $b['btc'], $b['fx'], $total));
 }
+
+/* ---------- 4b-2. Año cerrado, indicadores y series en el tiempo (v2.7.0) ----------
+ * Nada de esto toca la base de datos: se prueba con compras armadas a mano, con
+ * la misma forma que devuelve get_purchases(). */
+echo "\nAño cerrado y gráficas en el tiempo\n";
+$fake = function (string $first, int $n, float $monto, callable $precio) {
+    $rows = []; $accS = 0; $accM = 0.0;
+    for ($i = 0; $i < $n; $i++) {
+        $pr   = (float)$precio($i);
+        $sats = (int)floor($monto * 0.99 / $pr * SATS_PER_BTC);
+        $accS += $sats; $accM += $monto;
+        $rows[] = ['fecha' => date('Y-m-d', strtotime("$first +" . ($i * 7) . ' days')), 'monto_local' => $monto,
+                   'comision_monto' => $monto * 0.01, 'monto_usd' => $monto / 18, 'precio_local_btc' => $pr, 'sats' => $sats,
+                   'sats_acum' => $accS, 'inversion_acum' => $accM, 'valor_acum' => $accS / SATS_PER_BTC * $pr];
+    }
+    return $rows;
+};
+$px = ['btc_local' => 2000000.0, 'btc_usd' => 100000.0, 'usd_local' => 20.0];
+
+// TIR: 10% anual exacto con uno y con dos depósitos
+$r1 = xirr([['2025-01-01', -1000.0], ['2026-01-01', 1100.0]]);
+$r2 = xirr([['2024-01-02', -1000.0], ['2025-01-01', -1000.0], ['2026-01-01', 2310.0]]);
+$ok('xirr: un depósito al 10%', $r1 !== null && abs($r1 - 0.10) < 0.0005, (string)$r1);
+$ok('xirr: dos depósitos al 10%', $r2 !== null && abs($r2 - 0.10) < 0.0005, (string)$r2);
+$ok('xirr: pérdida total no revienta', xirr([['2025-01-01', -1000.0], ['2026-01-01', 0.0]]) === null);
+$corto = $fake('2026-03-19', 10, 1000.0, fn($i) => 1000000 + $i * 1000);
+$ok('TIR: no se anualiza antes de un año', year_tir($corto, 9000.0, '2026-12-31') === null);
+$ok('TIR: aparece al cumplir el año', is_array(year_tir($corto, 9000.0, '2027-03-19')));
+
+// Año cerrado: sale de las fechas, sin estatus
+$ultimoDia = function (int $year): string {
+    $d = new DateTime("$year-12-31");
+    while ((int)$d->format('N') !== purchase_day()) $d->modify('-1 day');
+    return $d->format('Y-m-d');
+};
+$fin   = $ultimoDia(2026);
+$antes = date('Y-m-d', strtotime("$fin -7 days"));
+$yr26  = ['year' => 2026, 'planned_weeks' => 52];
+$hasta = fn(string $last) => [['fecha' => date('Y-m-d', strtotime("$last -7 days"))], ['fecha' => $last]];
+$ok('año sin compras: no está cerrado', !year_is_closed($yr26, [], '2027-06-01'));
+$ok('año anterior con compras: cerrado', year_is_closed($yr26, $hasta($antes), '2027-01-01'));
+$ok('año futuro: abierto', !year_is_closed(['year' => 2027], $hasta('2027-01-07'), '2026-12-31'));
+$ok('último día de compra ya registrado: cerrado', year_is_closed($yr26, $hasta($fin), $fin));
+$ok('falta la última compra: abierto', !year_is_closed($yr26, $hasta($antes), $fin));
+$ok('a media semana, con un día de compra por delante: abierto', !year_is_closed($yr26, $hasta($antes), date('Y-m-d', strtotime("$antes +2 days"))));
+$ok('año cerrado: sin próxima compra', year_next_purchase($yr26, $hasta($fin), $fin) === '');
+$ok('año vacío del próximo año: su primer día de compra',
+    (int)date('N', strtotime(year_next_purchase(['year' => 2027], [], '2026-12-31'))) === purchase_day()
+    && substr(year_next_purchase(['year' => 2027], [], '2026-12-31'), 0, 4) === '2027');
+
+// Indicadores del recorrido
+$anio = $fake('2026-03-19', 42, 1000.0, fn($i) => 1000000 + 300000 * sin($i / 4));
+$sum  = year_summary($anio, $px, '2026-12-31');
+$ok('costo promedio × BTC = lo invertido', abs($sum['costo_btc'] * $sum['btc'] - $sum['invertido']) < 0.01);
+$ok('la compra más barata cuesta menos que la más cara', $sum['mejor']['precio'] < $sum['cara']['precio'] && $sum['mejor']['sats'] > $sum['cara']['sats']);
+$ok('semanas en verde dentro del total', $sum['verdes'] >= 0 && $sum['verdes'] <= $sum['compras']);
+$ok('múltiplo = valor / invertido', abs($sum['multiplo'] - $sum['valor'] / $sum['invertido']) < 1e-9);
+$ok('cierre: lo acumulado al precio de la última compra', abs($sum['cierre_valor'] - end($anio)['valor_acum']) < 0.01);
+$ok('sin compras: nada se divide entre cero', year_summary([], $px, '2026-12-31')['costo_btc'] === 0.0);
+
+// Después del cierre: lo aportado fijo, una fecha por punto, nada del futuro, hoy al final
+$later = [];
+for ($i = 1; $i <= 120; $i++) {
+    $f = date('Y-m-d', strtotime(end($anio)['fecha'] . ' +' . ($i * 7) . ' days'));
+    $later[] = ['fecha' => $f, 'precio_local_btc' => 900000 + $i * 5000];
+    if ($i % 10 === 0) $later[] = ['fecha' => $f, 'precio_local_btc' => 1];           // dos compras el mismo día
+}
+$hoy = date('Y-m-d', strtotime(end($anio)['fecha'] . ' +702 days'));                  // 100 semanas y dos días
+$ac  = after_close_series($anio, $later, $px, $hoy);
+$fechas = array_column($ac['points'], 'fecha');
+$orden  = $fechas; sort($orden);
+$ok('después del cierre: empieza en el cierre', $fechas[0] === end($anio)['fecha'] && abs($ac['points'][0]['valor'] - $sum['cierre_valor']) < 0.01);
+$ok('después del cierre: fechas únicas y en orden', $fechas === $orden && count($fechas) === count(array_unique($fechas)));
+$ok('después del cierre: nada del futuro', max($fechas) === $hoy);
+$ok('después del cierre: el último punto es hoy, al precio en vivo',
+    end($ac['points'])['hoy'] && abs(end($ac['points'])['valor'] - $sum['btc'] * $px['btc_local']) < 0.01);
+$ok('después del cierre: lo aportado no cambia', abs($ac['inv'] - $sum['invertido']) < 0.01);
+$ok('después del cierre: con muchos puntos pasa a mensual', count($fechas) < 80 && count($fechas) > 26, count($fechas) . ' puntos');
+$recien = after_close_series($anio, [], $px, end($anio)['fecha']);
+$ok('recién cerrado: solo el punto del cierre', count($recien['points']) === 1);
+
+// Todo el recorrido: en cada fecha las franjas suman el total y lo aportado solo crece
+$a25 = $fake('2025-03-13', 42, 900.0, fn($i) => 700000 + 5000 * $i);
+$j = journey_series([['year' => 2025, 'closed' => true, 'purchases' => $a25], ['year' => 2026, 'closed' => true, 'purchases' => $anio],
+                     ['year' => 2027, 'closed' => false, 'purchases' => []]], $px, '2027-01-03');
+$n = count($j['dates']);
+$ok('recorrido: todas las series miden lo mismo', count($j['inv']) === $n && count($j['years'][2025]) === $n && count($j['years'][2026]) === $n);
+$ok('recorrido: un año vacío no entra', !isset($j['years'][2027]));
+$crece = true;
+for ($i = 1; $i < $n; $i++) if ($j['inv'][$i] < $j['inv'][$i - 1]) $crece = false;
+$ok('recorrido: lo aportado nunca baja', $crece && end($j['inv']) === 42 * 900.0 + 42 * 1000.0);
+$ok('recorrido: antes de empezar, un año vale cero', $j['years'][2026][0] === 0.0);
+$ok('recorrido: termina hoy con el precio en vivo',
+    $j['hoy'] && end($j['dates']) === '2027-01-03'
+    && abs(end($j['years'][2025]) + end($j['years'][2026]) - (end($a25)['sats_acum'] + end($anio)['sats_acum']) / SATS_PER_BTC * $px['btc_local']) < 0.02);
+$ok('recorrido: un cierre por año cerrado', count($j['closes']) === 2 && $j['closes'][0]['fecha'] === end($a25)['fecha']);
 
 /* ---------- 4c. La imagen para compartir se dibuja en los casos difíciles ---------- */
 require_once __DIR__ . '/../includes/sharecard.php';

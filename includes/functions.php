@@ -57,7 +57,7 @@ function security_headers(): void {
 }
 security_headers();
 
-const JDS_VERSION  = '2.6.0';
+const JDS_VERSION  = '2.7.0';
 const SATS_PER_BTC = 100000000;
 
 /**
@@ -772,22 +772,42 @@ function purchase_streak(array $purchases): int {
     return $streak;
 }
 
-function year_summary(array $purchases, array $prices): array {
+function year_summary(array $purchases, array $prices, ?string $today = null): array {
     $n = count($purchases);
-    $sats = $n ? end($purchases)['sats_acum'] : 0;
-    $inv  = $n ? end($purchases)['inversion_acum'] : 0.0;
-    $val  = $sats / SATS_PER_BTC * $prices['btc_local'];
+    $last = $n ? end($purchases) : null;
+    $sats = $n ? $last['sats_acum'] : 0;
+    $inv  = $n ? $last['inversion_acum'] : 0.0;
+    $btc  = $sats / SATS_PER_BTC;
+    $val  = $btc * $prices['btc_local'];
     $invUsd = array_sum(array_column($purchases, 'monto_usd'));
-    $fx   = fx_breakdown($inv, $invUsd, $sats / SATS_PER_BTC * $prices['btc_usd'], (float)$prices['usd_local']);
+    $fx   = fx_breakdown($inv, $invUsd, $btc * $prices['btc_usd'], (float)$prices['usd_local']);
+
+    // El recorrido: la compra más barata y la más cara (por precio de BTC, no por
+    // sats: así no depende de que el monto semanal sea siempre el mismo) y las
+    // semanas en que lo acumulado valía más de lo invertido.
+    $best = null; $worst = null; $green = 0; $priceSum = 0.0;
+    foreach ($purchases as $p) {
+        $price = (float)$p['precio_local_btc'];
+        $priceSum += $price;
+        if ($best === null || $price < (float)$best['precio_local_btc'])   $best  = $p;
+        if ($worst === null || $price > (float)$worst['precio_local_btc']) $worst = $p;
+        if ($p['valor_acum'] >= $p['inversion_acum']) $green++;
+    }
+    $pick = function (?array $p): ?array {
+        return $p ? ['fecha' => $p['fecha'], 'sats' => (int)$p['sats'], 'precio' => (float)$p['precio_local_btc']] : null;
+    };
+    // La fotografía del cierre: lo acumulado, valuado al precio de la última compra.
+    $closeVal = $n ? (float)$last['valor_acum'] : 0.0;
+
     return [
         'compras'       => $n,
         'sats'          => $sats,
-        'btc'           => $sats / SATS_PER_BTC,
+        'btc'           => $btc,
         'invertido'     => $inv,
         'invertido_usd' => $invUsd,
         'comisiones'    => array_sum(array_column($purchases, 'comision_monto')),
         'valor'         => $val,
-        'valor_usd'     => $sats / SATS_PER_BTC * $prices['btc_usd'],
+        'valor_usd'     => $btc * $prices['btc_usd'],
         'pnl'           => $val - $inv,
         'pnl_pct'       => $inv > 0 ? ($val - $inv) / $inv : 0,
         'sats_promedio' => $n ? $sats / $n : 0,
@@ -797,7 +817,199 @@ function year_summary(array $purchases, array $prices): array {
         'efecto_fx'     => $fx['fx'],
         'tc_promedio'   => $fx['fx_avg'],
         'tc_hoy'        => (float)$prices['usd_local'],
+        // Desde la v2.7.0
+        'costo_btc'       => $btc > 0 ? $inv / $btc : 0.0,       // lo invertido entre lo comprado: incluye comisiones
+        'costo_btc_usd'   => $btc > 0 ? $invUsd / $btc : 0.0,
+        'precio_promedio' => $n ? $priceSum / $n : 0.0,          // promedio simple de los precios de compra
+        'multiplo'        => $inv > 0 ? $val / $inv : 0.0,
+        'mejor'           => $pick($best),
+        'cara'            => $pick($worst),
+        'verdes'          => $green,
+        'primera'         => $n ? $purchases[0]['fecha'] : '',
+        'ultima'          => $n ? $last['fecha'] : '',
+        'cierre_valor'    => $closeVal,
+        'cierre_pnl_pct'  => $inv > 0 ? ($closeVal - $inv) / $inv : 0.0,
+        'desde_cierre'    => $closeVal > 0 ? ($val - $closeVal) / $closeVal : 0.0,
+        'tir'             => year_tir($purchases, $val, $today),
     ];
+}
+
+/**
+ * ¿El año ya terminó de construirse? No es un estatus que el dueño tenga que
+ * cambiar: sale de las fechas. Un año anterior al actual está cerrado; el año
+ * en curso lo está cuando ya no queda ningún día de compra después de la
+ * última compra registrada (el 31 de diciembre que cae en día de compra, con
+ * su compra ya anotada). Un año sin compras nunca está «cerrado»: está vacío.
+ */
+function year_is_closed(array $yearRow, array $purchases, ?string $today = null): bool {
+    if (!count($purchases)) return false;
+    $today = $today ?: date('Y-m-d');
+    $year  = (int)$yearRow['year'];
+    $cur   = (int)substr($today, 0, 4);
+    if ($year !== $cur) return $year < $cur;
+    $last = max(array_column($purchases, 'fecha'));
+    $d    = new DateTime(max($today, date('Y-m-d', strtotime($last . ' +1 day'))));
+    $end  = new DateTime($year . '-12-31');
+    $day  = purchase_day();
+    while ($d <= $end) {
+        if ((int)$d->format('N') === $day) return false;
+        $d->modify('+1 day');
+    }
+    return true;
+}
+
+/**
+ * Tasa interna de retorno anual: la tasa a la que tendría que haber crecido cada
+ * aportación, desde su fecha, para llegar al valor final. $flows es una lista de
+ * [fecha, monto]: negativo lo que se aporta, positivo lo que se tiene al final.
+ *
+ * Se resuelve por bisección. Con aportaciones primero y un solo valor al final,
+ * la función solo cruza el cero una vez, así que no hace falta Newton ni adivinar.
+ */
+function xirr(array $flows): ?float {
+    if (count($flows) < 2) return null;
+    $t0 = strtotime($flows[0][0]);
+    $npv = function (float $r) use ($flows, $t0): float {
+        $s = 0.0;
+        foreach ($flows as $f) {
+            $s += $f[1] / pow(1 + $r, (strtotime($f[0]) - $t0) / 86400 / 365);
+        }
+        return $s;
+    };
+    $lo = -0.9999; $hi = 100.0;
+    $fLo = $npv($lo); $fHi = $npv($hi);
+    if ($fLo == 0.0) return $lo;
+    if ($fLo * $fHi > 0) return null;
+    for ($i = 0; $i < 200; $i++) {
+        $mid = ($lo + $hi) / 2;
+        $fMid = $npv($mid);
+        if (abs($fMid) < 1e-7 || ($hi - $lo) < 1e-9) return $mid;
+        if ($fLo * $fMid < 0) { $hi = $mid; } else { $lo = $mid; $fLo = $fMid; }
+    }
+    return ($lo + $hi) / 2;
+}
+
+/**
+ * TIR anual de un conjunto de compras valuadas hoy. Antes de cumplir un año
+ * desde la primera compra devuelve null: anualizar nueve meses convierte un
+ * −20% en un −45% que no le dice nada a nadie.
+ */
+function year_tir(array $purchases, float $valueNow, ?string $today = null): ?array {
+    if (!count($purchases) || $valueNow <= 0) return null;
+    $today = $today ?: date('Y-m-d');
+    $first = min(array_column($purchases, 'fecha'));
+    $days  = (int)round((strtotime($today) - strtotime($first)) / 86400);
+    if ($days < 365) return null;
+    $flows = [];
+    foreach ($purchases as $p) $flows[] = [$p['fecha'], -(float)$p['monto_local']];
+    usort($flows, function ($a, $b) { return strcmp($a[0], $b[0]); });
+    $flows[] = [$today, $valueNow];
+    $r = xirr($flows);
+    return $r === null ? null : ['tasa' => $r, 'anios' => $days / 365];
+}
+
+/**
+ * Precios de BTC de las compras posteriores a una fecha, de cualquier año: con
+ * ellos se valúa un año ya cerrado sin pedirle historial a nadie. Es la misma
+ * regla de la gráfica de construcción: el precio de ESA fecha.
+ */
+function later_prices(string $after): array {
+    $st = db()->prepare('SELECT p.fecha, p.precio_local_btc FROM purchases p JOIN years y ON y.id = p.year_id
+                         WHERE y.deleted = 0 AND p.fecha > ?' . purchases_live('p') . ' ORDER BY p.fecha ASC, p.id ASC');
+    $st->execute([$after]);
+    return $st->fetchAll();
+}
+
+/**
+ * De una lista de fechas en orden, los índices que se quedan cuando hay
+ * demasiados puntos: los $recent más nuevos completos y, de los anteriores, el
+ * último de cada mes. El primero siempre se queda.
+ */
+function thin_monthly(array $dates, int $recent): array {
+    $n = count($dates);
+    $keep = [];
+    for ($i = 0; $i < $n; $i++) {
+        $isRecent  = $i >= $n - $recent;
+        $lastOfMon = $i === $n - 1 || substr($dates[$i], 0, 7) !== substr($dates[$i + 1], 0, 7);
+        if ($i === 0 || $isRecent || $lastOfMon) $keep[] = $i;
+    }
+    return $keep;
+}
+
+/**
+ * Un año cerrado, después de su cierre: lo aportado ya no cambia y el valor
+ * sigue moviéndose. El primer punto es el cierre; después, un punto por cada
+ * compra posterior del sitio (al precio de esa fecha) y, al final, hoy con el
+ * precio en vivo. Con más de un año de puntos semanales, los viejos pasan a
+ * uno por mes.
+ *
+ * $later viene de later_prices(). Devuelve ['inv' => float, 'points' => [...]],
+ * cada punto con fecha, valor y hoy (bool).
+ */
+function after_close_series(array $purchases, array $later, array $prices, ?string $today = null): array {
+    if (!count($purchases)) return ['inv' => 0.0, 'points' => []];
+    $today = $today ?: date('Y-m-d');
+    $last  = end($purchases);
+    $btc   = $last['sats_acum'] / SATS_PER_BTC;
+    $pts   = [['fecha' => $last['fecha'], 'valor' => (float)$last['valor_acum'], 'hoy' => false]];
+    foreach ($later as $l) {
+        $prev = end($pts)['fecha'];
+        if ($l['fecha'] <= $prev || $l['fecha'] > $today) continue; // una por fecha, nada del futuro
+        $pts[] = ['fecha' => $l['fecha'], 'valor' => $btc * (float)$l['precio_local_btc'], 'hoy' => false];
+    }
+    if (count($pts) > 60) {
+        $keep = thin_monthly(array_column($pts, 'fecha'), 26);
+        $pts  = array_values(array_intersect_key($pts, array_flip($keep)));
+    }
+    if ($today > end($pts)['fecha']) {
+        $pts[] = ['fecha' => $today, 'valor' => $btc * (float)$prices['btc_local'], 'hoy' => true];
+    }
+    return ['inv' => (float)$last['inversion_acum'], 'points' => $pts];
+}
+
+/**
+ * Todo el recorrido para la gráfica de la portada: en cada fecha de compra, lo
+ * que valían los sats de CADA año al precio de esa fecha, y lo aportado en total.
+ * Cada año es una franja; cuando un año se cierra su franja deja de recibir
+ * compras y sigue moviéndose con el precio.
+ *
+ * $years: lista de ['year' => int, 'closed' => bool, 'purchases' => get_purchases()].
+ */
+function journey_series(array $years, array $prices, ?string $today = null): array {
+    $today = $today ?: date('Y-m-d');
+    $all = []; $names = []; $closes = [];
+    foreach ($years as $y) {
+        if (!count($y['purchases'])) continue;
+        $names[] = (int)$y['year'];
+        foreach ($y['purchases'] as $p) $all[] = [$p['fecha'], (int)$y['year'], (int)$p['sats'], (float)$p['monto_local'], (float)$p['precio_local_btc']];
+        if (!empty($y['closed'])) $closes[] = ['year' => (int)$y['year'], 'fecha' => max(array_column($y['purchases'], 'fecha'))];
+    }
+    usort($all, function ($a, $b) { return strcmp($a[0], $b[0]); });
+    $out = ['dates' => [], 'inv' => [], 'years' => array_fill_keys($names, []), 'closes' => $closes, 'hoy' => false];
+    $sats = array_fill_keys($names, 0); $inv = 0.0;
+    $push = function (string $date, float $price) use (&$out, &$sats, &$inv, $names): void {
+        $out['dates'][] = $date;
+        $out['inv'][]   = round($inv, 2);
+        foreach ($names as $y) $out['years'][$y][] = round($sats[$y] / SATS_PER_BTC * $price, 2);
+    };
+    foreach ($all as $i => $a) {
+        $sats[$a[1]] += $a[2];
+        $inv += $a[3];
+        // Dos compras el mismo día cuentan como un solo punto, con la última
+        if (isset($all[$i + 1]) && $all[$i + 1][0] === $a[0]) continue;
+        $push($a[0], $a[4]);
+    }
+    if ($out['dates'] && $today > end($out['dates'])) {
+        $push($today, (float)$prices['btc_local']);
+        $out['hoy'] = true;
+    }
+    if (count($out['dates']) > 260) {
+        $keep = array_flip(thin_monthly($out['dates'], 104));
+        $out['dates'] = array_values(array_intersect_key($out['dates'], $keep));
+        $out['inv']   = array_values(array_intersect_key($out['inv'], $keep));
+        foreach ($names as $y) $out['years'][$y] = array_values(array_intersect_key($out['years'][$y], $keep));
+    }
+    return $out;
 }
 
 /**
@@ -813,6 +1025,9 @@ function year_summary_text(int $year, array $ys, int $planned, float $weekly, bo
     $s = t('ysum_amounts', (string)$year, owner_name(), $ys['compras'], $planned, money_full($weekly), $day,
            fmt_int($ys['sats']), fmt_num($ys['btc'], 8), money_full($ys['invertido']), money_full($ys['valor']),
            fmt_pct($ys['pnl_pct']));
+    if ($withFx && !empty($ys['costo_btc'])) {
+        $s .= ' ' . t('ysum_cost', money_full($ys['costo_btc']));
+    }
     if ($withFx && !is_usd_site() && $ys['invertido'] > 0) {
         $s .= ' ' . t('ysum_fx', fmt_pct($ys['efecto_btc'] / $ys['invertido']), fmt_pct($ys['efecto_fx'] / $ys['invertido']));
     }
@@ -861,6 +1076,38 @@ function site_summary_text(array $g, bool $amounts): string {
     $pct = $g['inv'] > 0 ? ($g['val'] - $g['inv']) / $g['inv'] : 0;
     return t('hsum_amounts', owner_name(), $g['compras'], day_name(purchase_day()), $since,
              fmt_int($g['sats']), money_full($g['inv']), money_full($g['val']), fmt_pct($pct));
+}
+
+/** El primer día de compra del sitio a partir de una fecha, incluida. */
+function upcoming_purchase_day(string $from): string {
+    $d = new DateTime($from);
+    $day = purchase_day();
+    while ((int)$d->format('N') !== $day) $d->modify('+1 day');
+    return $d->format('Y-m-d');
+}
+
+/**
+ * La próxima compra de un año, o '' si ya no le queda ninguna: en un año vacío
+ * es su primer día de compra; en uno en curso, el siguiente a la última.
+ */
+function year_next_purchase(array $yearRow, array $purchases, ?string $today = null): string {
+    $today = $today ?: date('Y-m-d');
+    $year  = (int)$yearRow['year'];
+    $from  = max($today, $year . '-01-01');
+    if (count($purchases)) $from = max($from, date('Y-m-d', strtotime(max(array_column($purchases, 'fecha')) . ' +1 day')));
+    $next = upcoming_purchase_day($from);
+    return (int)substr($next, 0, 4) === $year ? $next : '';
+}
+
+/** Fecha con su día de la semana: «jueves 7 ene 2027». */
+function fmt_fecha_dia(string $date): string {
+    return day_name((int)date('N', strtotime($date))) . ' ' . fmt_fecha($date);
+}
+
+/** Un «?» que explica un indicador al pasar el mouse o al enfocarlo. Sin JavaScript. */
+function tip(string $key, ...$args): string {
+    $txt = e(t($key, ...$args));
+    return '&nbsp;<span class="tip" tabindex="0" role="note" aria-label="' . $txt . '" data-tip="' . $txt . '">?</span>';
 }
 
 /** Próxima fecha de compra sugerida en el admin. */
