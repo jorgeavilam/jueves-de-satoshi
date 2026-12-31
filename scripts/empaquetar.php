@@ -79,8 +79,17 @@ function excluded(string $rel, array $rules): bool {
     return false;
 }
 
-/** Arma un zip con $files (ruta en el zip => ruta en disco). */
+/**
+ * Arma un zip con $files (ruta en el zip => ruta en disco).
+ *
+ * Los .js van al final. Algunos hostings suman a ClamAV las firmas Foxhole de
+ * Sanesecurity, que no leen el contenido: rechazan un zip por traer un .js en
+ * cierta posición. Con la v2.7.0, cPanel canceló la subida por charts.js en el
+ * lugar 24 («Sanesecurity.Foxhole.JS_Zip_24»); con los .js al final, pasó.
+ */
 function make_zip(string $path, array $files): array {
+    $js    = array_filter($files, function ($rel) { return strtolower(substr($rel, -3)) === '.js'; }, ARRAY_FILTER_USE_KEY);
+    $files = array_diff_key($files, $js) + $js;
     @unlink($path);
     $z = new ZipArchive();
     if ($z->open($path, ZipArchive::CREATE) !== true) { fwrite(STDERR, "No pude crear $path\n"); exit(1); }
